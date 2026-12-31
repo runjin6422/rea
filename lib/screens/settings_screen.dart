@@ -356,7 +356,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const Card(
             child: ListTile(
               leading: Icon(Icons.info_outline_rounded),
-              title: Text('REA Player v1.1.0'),
+              title: Text('REA Player v1.1.1'),
               subtitle: Text(
                 'Flutter + libmpv(FFmpeg) · SMB / WebDAV / SFTP Direct NAS Player',
                 style: TextStyle(fontSize: 12),

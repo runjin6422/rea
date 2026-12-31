@@ -75,6 +75,60 @@ void main() {
       expect(files[1].isVideo, isTrue);
       expect(files[1].size, 1073741824);
     });
+
+    test('buildUri single-encodes Korean paths and spaces without double-encoding', () {
+      final client = WebDavNasClient(
+        host: 'nas.example.com',
+        port: 15006,
+        useHttps: true,
+        allowSelfSignedCert: true,
+        username: 'jin',
+        password: 'pw',
+      );
+      final uri = client.buildUri('/영화 모음/인셉션 4K.mkv');
+      expect(uri.toString(), isNot(contains('%25')));
+      expect(Uri.decodeFull(uri.path), '/영화 모음/인셉션 4K.mkv');
+    });
+
+    test('negotiates HTTP Digest Auth automatically on 401 challenge', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var sawDigestHeader = false;
+      server.listen((req) async {
+        final auth = req.headers.value(HttpHeaders.authorizationHeader) ?? '';
+        if (!auth.startsWith('Digest ')) {
+          req.response.statusCode = HttpStatus.unauthorized;
+          req.response.headers.set(
+            HttpHeaders.wwwAuthenticateHeader,
+            'Digest realm="SynologyWebDAV", nonce="abc123nonce", qop="auth"',
+          );
+          await req.response.close();
+          return;
+        }
+        sawDigestHeader = auth.contains('username="jin.6422"') &&
+            auth.contains('realm="SynologyWebDAV"') &&
+            auth.contains('nonce="abc123nonce"');
+        req.response.statusCode = 207;
+        req.response.write('<D:multistatus xmlns:D="DAV:"/>');
+        await req.response.close();
+      });
+
+      final client = WebDavNasClient(
+        host: '127.0.0.1',
+        port: server.port,
+        useHttps: false,
+        allowSelfSignedCert: true,
+        username: 'jin.6422',
+        password: 'mypassword',
+      );
+
+      try {
+        await client.connect();
+        expect(sawDigestHeader, isTrue);
+      } finally {
+        await client.close();
+        await server.close(force: true);
+      }
+    });
   });
 
   group('LocalStreamProxy', () {

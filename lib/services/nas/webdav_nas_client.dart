@@ -1,12 +1,58 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:xml/xml.dart';
 
 import '../../models/nas_file.dart';
 import 'nas_client.dart';
 
+class _DigestChallenge {
+  final String realm;
+  final String nonce;
+  final String? opaque;
+  final String? qop;
+  final String algorithm;
+
+  const _DigestChallenge({
+    required this.realm,
+    required this.nonce,
+    this.opaque,
+    this.qop,
+    this.algorithm = 'MD5',
+  });
+
+  static _DigestChallenge? parse(String header) {
+    final trimmed = header.trim();
+    if (!trimmed.toLowerCase().startsWith('digest ')) return null;
+    final params = <String, String>{};
+    final pattern = RegExp(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))');
+    for (final m in pattern.allMatches(trimmed.substring(7))) {
+      final key = m.group(1)!.toLowerCase();
+      final val = m.group(2) ?? m.group(3) ?? '';
+      params[key] = val;
+    }
+    final realm = params['realm'];
+    final nonce = params['nonce'];
+    if (realm == null || nonce == null) return null;
+    return _DigestChallenge(
+      realm: realm,
+      nonce: nonce,
+      opaque: params['opaque'],
+      qop: params['qop'],
+      algorithm: (params['algorithm'] ?? 'MD5').toUpperCase(),
+    );
+  }
+}
+
 class WebDavNasClient extends NasClient {
+  static const String _propfindBody =
+      '<?xml version="1.0" encoding="utf-8"?>'
+      '<D:propfind xmlns:D="DAV:"><D:prop>'
+      '<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/>'
+      '</D:prop></D:propfind>';
+
   final String host;
   final int port;
   final bool useHttps;
@@ -16,6 +62,9 @@ class WebDavNasClient extends NasClient {
   final String basePath;
 
   HttpClient? _client;
+  _DigestChallenge? _digestChallenge;
+  int _nonceCount = 0;
+  final Random _random = Random.secure();
 
   WebDavNasClient({
     required this.host,
@@ -38,12 +87,74 @@ class WebDavNasClient extends NasClient {
     return client;
   }
 
-  String _authHeader() {
+  String _basicAuthHeader() {
     final token = base64Encode(utf8.encode('$username:$password'));
     return 'Basic $token';
   }
 
-  Uri _buildUri(String remotePath, {bool isDirectory = false}) {
+  String _hash(String input, String algorithm) {
+    final bytes = utf8.encode(input);
+    if (algorithm.startsWith('SHA-256')) {
+      return sha256.convert(bytes).toString();
+    }
+    return md5.convert(bytes).toString();
+  }
+
+  String _buildDigestHeader({
+    required _DigestChallenge challenge,
+    required String method,
+    required String requestUri,
+  }) {
+    _nonceCount += 1;
+    final nc = _nonceCount.toRadixString(16).padLeft(8, '0');
+    final cnonceBytes = List<int>.generate(8, (_) => _random.nextInt(256));
+    final cnonce =
+        cnonceBytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+    final alg = challenge.algorithm;
+    final ha1 = _hash('$username:${challenge.realm}:$password', alg);
+    final ha2 = _hash('$method:$requestUri', alg);
+
+    final qopOptions = challenge.qop
+        ?.split(',')
+        .map((e) => e.trim().toLowerCase())
+        .toList();
+    final useAuthQop = qopOptions != null && qopOptions.contains('auth');
+
+    final response = useAuthQop
+        ? _hash('$ha1:${challenge.nonce}:$nc:$cnonce:auth:$ha2', alg)
+        : _hash('$ha1:${challenge.nonce}:$ha2', alg);
+
+    final parts = <String>[
+      'username="$username"',
+      'realm="${challenge.realm}"',
+      'nonce="${challenge.nonce}"',
+      'uri="$requestUri"',
+      'response="$response"',
+      if (challenge.opaque != null) 'opaque="${challenge.opaque}"',
+      if (alg != 'MD5') 'algorithm=$alg',
+      if (useAuthQop) 'qop=auth',
+      if (useAuthQop) 'nc=$nc',
+      if (useAuthQop) 'cnonce="$cnonce"',
+    ];
+    return 'Digest ${parts.join(', ')}';
+  }
+
+  String? _authHeaderFor(String method, Uri uri) {
+    if (username.isEmpty) return null;
+    if (_digestChallenge != null) {
+      final reqUri = uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path;
+      return _buildDigestHeader(
+        challenge: _digestChallenge!,
+        method: method,
+        requestUri: reqUri,
+      );
+    }
+    return _basicAuthHeader();
+  }
+
+  /// Builds a properly single-encoded WebDAV URI (handles Korean characters & spaces).
+  Uri buildUri(String remotePath, {bool isDirectory = false}) {
     final normalizedBase = _normalizePath(basePath);
     final normalizedTarget = _normalizePath(remotePath);
 
@@ -60,24 +171,18 @@ class WebDavNasClient extends NasClient {
       combined = '$normalizedBase$normalizedTarget';
     }
 
-    if (isDirectory && !combined.endsWith('/')) {
-      combined = '$combined/';
-    }
-
-    final segments = combined
-        .split('/')
-        .where((s) => s.isNotEmpty)
-        .map(Uri.encodeComponent)
-        .join('/');
-
-    final encodedPath =
-        '/$segments${isDirectory && segments.isNotEmpty ? '/' : ''}';
+    final rawSegments =
+        combined.split('/').where((s) => s.isNotEmpty).toList();
+    final pathSegments = <String>[
+      ...rawSegments,
+      if (isDirectory && rawSegments.isNotEmpty) '',
+    ];
 
     return Uri(
       scheme: useHttps ? 'https' : 'http',
       host: host,
       port: port,
-      path: encodedPath,
+      pathSegments: pathSegments.isEmpty ? const [''] : pathSegments,
     );
   }
 
@@ -91,26 +196,129 @@ class WebDavNasClient extends NasClient {
     return p;
   }
 
+  /// Sends a WebDAV HTTP request with automatic HTTP Digest Auth negotiation and redirect handling.
+  Future<HttpClientResponse> _sendRequest({
+    required String method,
+    required Uri uri,
+    Map<String, String> headers = const {},
+    String? body,
+    int maxRedirects = 3,
+  }) async {
+    var currentUri = uri;
+    var triedDigestRetry = false;
+
+    for (var attempt = 0; attempt <= maxRedirects + 1; attempt++) {
+      final req = await _ensureClient().openUrl(method, currentUri);
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.userAgentHeader, 'REAPlayer/1.1');
+
+      for (final entry in headers.entries) {
+        req.headers.set(entry.key, entry.value);
+      }
+
+      final auth = _authHeaderFor(method, currentUri);
+      if (auth != null) {
+        req.headers.set(HttpHeaders.authorizationHeader, auth);
+      }
+
+      if (body != null) {
+        final bodyBytes = utf8.encode(body);
+        req.headers.contentLength = bodyBytes.length;
+        req.add(bodyBytes);
+      }
+
+      final res = await req.close();
+
+      // Handle HTTP Digest Auth challenge on 401
+      if (res.statusCode == 401 && !triedDigestRetry && username.isNotEmpty) {
+        final wwwAuthValues = res.headers[HttpHeaders.wwwAuthenticateHeader];
+        _DigestChallenge? parsed;
+        if (wwwAuthValues != null) {
+          for (final h in wwwAuthValues) {
+            parsed = _DigestChallenge.parse(h);
+            if (parsed != null) break;
+          }
+        }
+        if (parsed != null) {
+          await res.drain<void>();
+          _digestChallenge = parsed;
+          _nonceCount = 0;
+          triedDigestRetry = true;
+          continue;
+        }
+      }
+
+      // Handle redirects (301/302/303/307/308)
+      if (res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308) {
+        final location = res.headers.value(HttpHeaders.locationHeader);
+        if (location != null && location.isNotEmpty && attempt < maxRedirects) {
+          await res.drain<void>();
+          currentUri = currentUri.resolve(location);
+          continue;
+        }
+      }
+
+      return res;
+    }
+
+    throw const NasConnectionException('리다이렉트 횟수를 초과했습니다.');
+  }
+
+  NasConnectionException _formatHttpError(
+    int statusCode,
+    HttpClientResponse res,
+  ) {
+    if (statusCode == 401) {
+      final wwwAuth =
+          res.headers.value(HttpHeaders.wwwAuthenticateHeader) ?? '';
+      final schemeHint =
+          wwwAuth.isNotEmpty ? ' [${wwwAuth.split(' ').first}]' : '';
+      return NasConnectionException(
+        'WebDAV 인증 실패 (HTTP 401$schemeHint).\n'
+        '아이디/비밀번호 오타, 2단계 인증(OTP) 적용 여부, 또는 시놀로지 IP 자동 차단 목록을 확인해 주세요.',
+      );
+    }
+    if (statusCode == 403) {
+      return const NasConnectionException(
+        'WebDAV 접근 거부 (HTTP 403).\n'
+        '시놀로지 제어판 → 사용자 → 응용 프로그램에서 WebDAV Server 허용과 공유 폴더 읽기 권한, 또는 IP 자동 차단을 확인해 주세요.',
+      );
+    }
+    if (statusCode == 404) {
+      return const NasConnectionException(
+        '경로를 찾을 수 없습니다 (HTTP 404).\n시작 폴더 경로를 확인해 주세요.',
+      );
+    }
+    if (statusCode == 405) {
+      return const NasConnectionException(
+        'WebDAV 요청이 허용되지 않는 포트/경로입니다 (HTTP 405).\n'
+        '관리자 웹페이지 포트가 아닌 WebDAV 전용 포트(예: 5006, 15006)인지 확인해 주세요.',
+      );
+    }
+    return NasConnectionException('WebDAV 서버 응답 오류 (HTTP $statusCode)');
+  }
+
   @override
   Future<void> connect() async {
     _ensureClient();
-    // Validate connectivity and credentials via a lightweight Depth: 0 PROPFIND.
-    final uri = _buildUri('/', isDirectory: true);
+    final uri = buildUri('/', isDirectory: true);
     try {
-      final req = await _ensureClient().openUrl('PROPFIND', uri);
-      req.headers.set('Depth', '0');
-      if (username.isNotEmpty) {
-        req.headers.set(HttpHeaders.authorizationHeader, _authHeader());
-      }
-      final res = await req.close();
+      final res = await _sendRequest(
+        method: 'PROPFIND',
+        uri: uri,
+        headers: const {
+          'Depth': '0',
+          HttpHeaders.contentTypeHeader: 'application/xml; charset=utf-8',
+        },
+        body: _propfindBody,
+      );
       await res.drain<void>();
-      if (res.statusCode == 401 || res.statusCode == 403) {
-        throw const NasConnectionException('WebDAV 인증에 실패했습니다. 아이디/비밀번호를 확인해 주세요.');
-      }
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw NasConnectionException(
-          'WebDAV 서버 응답 오류 (HTTP ${res.statusCode})',
-        );
+        throw _formatHttpError(res.statusCode, res);
       }
     } on NasConnectionException {
       rethrow;
@@ -121,27 +329,20 @@ class WebDavNasClient extends NasClient {
 
   @override
   Future<List<NasFile>> listDirectory(String path) async {
-    final uri = _buildUri(path, isDirectory: true);
+    final uri = buildUri(path, isDirectory: true);
     try {
-      final req = await _ensureClient().openUrl('PROPFIND', uri);
-      req.headers.set('Depth', '1');
-      req.headers.set(HttpHeaders.contentTypeHeader, 'application/xml; charset=utf-8');
-      if (username.isNotEmpty) {
-        req.headers.set(HttpHeaders.authorizationHeader, _authHeader());
-      }
-      req.write(
-        '<?xml version="1.0" encoding="utf-8"?>'
-        '<D:propfind xmlns:D="DAV:"><D:prop>'
-        '<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/>'
-        '</D:prop></D:propfind>',
+      final res = await _sendRequest(
+        method: 'PROPFIND',
+        uri: uri,
+        headers: const {
+          'Depth': '1',
+          HttpHeaders.contentTypeHeader: 'application/xml; charset=utf-8',
+        },
+        body: _propfindBody,
       );
-      final res = await req.close();
       final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode == 401 || res.statusCode == 403) {
-        throw const NasConnectionException('WebDAV 접근 권한이 없습니다.');
-      }
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        throw NasConnectionException('폴더 목록 조회 실패 (HTTP ${res.statusCode})');
+        throw _formatHttpError(res.statusCode, res);
       }
 
       return parsePropfindXml(body, requestPath: uri.path);
@@ -180,7 +381,6 @@ class WebDavNasClient extends NasClient {
         decodedPath = _normalizePath(rawHref);
       }
 
-      // Skip the directory itself.
       if (decodedPath == normalizedReq) continue;
 
       final propElem = response.descendants
@@ -244,12 +444,8 @@ class WebDavNasClient extends NasClient {
 
   @override
   Future<int> getFileSize(String path) async {
-    final uri = _buildUri(path);
-    final req = await _ensureClient().headUrl(uri);
-    if (username.isNotEmpty) {
-      req.headers.set(HttpHeaders.authorizationHeader, _authHeader());
-    }
-    final res = await req.close();
+    final uri = buildUri(path);
+    final res = await _sendRequest(method: 'HEAD', uri: uri);
     await res.drain<void>();
     if (res.contentLength > 0) return res.contentLength;
     final headerLen = res.headers.value(HttpHeaders.contentLengthHeader);
@@ -262,23 +458,20 @@ class WebDavNasClient extends NasClient {
     int? start,
     int? end,
   }) async {
-    final uri = _buildUri(path);
-    final req = await _ensureClient().getUrl(uri);
-    if (username.isNotEmpty) {
-      req.headers.set(HttpHeaders.authorizationHeader, _authHeader());
-    }
+    final uri = buildUri(path);
+    final headers = <String, String>{};
     if (start != null || end != null) {
       final rangeStart = start ?? 0;
       if (end != null && end > rangeStart) {
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-${end - 1}');
+        headers[HttpHeaders.rangeHeader] = 'bytes=$rangeStart-${end - 1}';
       } else {
-        req.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
+        headers[HttpHeaders.rangeHeader] = 'bytes=$rangeStart-';
       }
     }
-    final res = await req.close();
+    final res = await _sendRequest(method: 'GET', uri: uri, headers: headers);
     if (res.statusCode != 200 && res.statusCode != 206) {
       await res.drain<void>();
-      throw NasConnectionException('파일 스트리밍 오류 (HTTP ${res.statusCode})');
+      throw _formatHttpError(res.statusCode, res);
     }
     return res;
   }
